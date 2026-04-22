@@ -56,17 +56,22 @@ class DirectoryManager:
             # Now, see if we can figure out from the header
             rom = NaomiRom(data)
             if rom.valid:
-                # Arbitrarily choose Japan as default region
-                naomi_region = {
-                    CabinetRegionEnum.REGION_JAPAN: NaomiRomRegionEnum.REGION_JAPAN,
-                    CabinetRegionEnum.REGION_USA: NaomiRomRegionEnum.REGION_USA,
-                    CabinetRegionEnum.REGION_EXPORT: NaomiRomRegionEnum.REGION_EXPORT,
-                    CabinetRegionEnum.REGION_KOREA: NaomiRomRegionEnum.REGION_KOREA,
-                    CabinetRegionEnum.REGION_AUSTRALIA: NaomiRomRegionEnum.REGION_AUSTRALIA,
-                }.get(region, NaomiRomRegionEnum.REGION_JAPAN)
-                self.__names[local_key] = rom.names[naomi_region]
-                self.__checksums[checksum] = self.__names[local_key]
-                return self.__names[local_key]
+                try:
+                    # Arbitrarily choose Japan as default region
+                    naomi_region = {
+                        CabinetRegionEnum.REGION_JAPAN: NaomiRomRegionEnum.REGION_JAPAN,
+                        CabinetRegionEnum.REGION_USA: NaomiRomRegionEnum.REGION_USA,
+                        CabinetRegionEnum.REGION_EXPORT: NaomiRomRegionEnum.REGION_EXPORT,
+                        CabinetRegionEnum.REGION_KOREA: NaomiRomRegionEnum.REGION_KOREA,
+                        CabinetRegionEnum.REGION_AUSTRALIA: NaomiRomRegionEnum.REGION_AUSTRALIA,
+                    }.get(region, NaomiRomRegionEnum.REGION_JAPAN)
+                    self.__names[local_key] = rom.names[naomi_region]
+                    self.__checksums[checksum] = self.__names[local_key]
+                    return self.__names[local_key]
+                except UnicodeDecodeError:
+                    # Some third-party conversions contain non-ASCII bytes in title fields.
+                    # Ignore header names in this case and fall back to filename below.
+                    pass
 
             # Finally, fall back to filename, getting rid of extensions and underscores
             self.__names[local_key] = os.path.splitext(os.path.basename(filename))[0].replace('_', ' ')

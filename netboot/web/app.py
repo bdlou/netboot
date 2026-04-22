@@ -1,14 +1,17 @@
 import os
 import os.path
+import threading
+import time
+import zlib
 import yaml
 import traceback
 from functools import wraps
-from typing import Callable, Dict, List, Any, Optional, cast
+from typing import Callable, Dict, List, Any, Optional, Set, cast
 
 from flask import Flask, Response, request, render_template, make_response, jsonify as flask_jsonify
 from werkzeug.routing import PathConverter
 from netdimm import NetDimm, NetDimmVersionEnum, NetDimmTargetEnum
-from naomi import NaomiRomRegionEnum
+from naomi import NaomiRom, NaomiRomRegionEnum
 from netboot import Cabinet, CabinetRegionEnum, CabinetPowerStateEnum, CabinetManager, DirectoryManager, PatchManager, SRAMManager, SettingsManager
 from smartoutlet import ALL_OUTLET_CLASSES
 
@@ -20,6 +23,31 @@ app = Flask(
     static_folder=os.path.join(current_directory, 'static'),
     template_folder=os.path.join(current_directory, 'templates'),
 )
+
+
+games_progress_lock = threading.Lock()
+games_progress: Dict[str, Dict[str, Any]] = {}
+
+
+def _games_progress_key(ip: str, requestid: str) -> str:
+    return f"{ip}:{requestid}"
+
+
+def _set_games_progress(ip: str, requestid: str, progress: Dict[str, Any]) -> None:
+    with games_progress_lock:
+        games_progress[_games_progress_key(ip, requestid)] = progress
+
+
+def _get_games_progress(ip: str, requestid: str) -> Dict[str, Any]:
+    with games_progress_lock:
+        return dict(games_progress.get(_games_progress_key(ip, requestid), {
+            'state': 'idle',
+            'message': 'not started',
+            'current_file': None,
+            'processed': 0,
+            'total': 0,
+            'updated_at': 0.0,
+        }))
 
 
 def jsonify(func: Callable[..., Dict[str, Any]]) -> Callable[..., Response]:
@@ -36,8 +64,10 @@ def jsonify(func: Callable[..., Dict[str, Any]]) -> Callable[..., Response]:
     return decoratedfunction
 
 
-def cabinet_to_dict(cab: Cabinet, dirmanager: DirectoryManager) -> Dict[str, Any]:
+def cabinet_to_dict(cab: Cabinet, dirmanager: DirectoryManager, available_files: Optional[Set[str]] = None) -> Dict[str, Any]:
     status, progress = cab.state
+    available_files = available_files if available_files is not None else _all_managed_roms(dirmanager)
+    selectable_files = sorted([filename for filename in cab.patches if filename in available_files])
 
     # Adding some defaults here is a nasty hack, but it works, so meh.
     outlet = cab.outlet if cab.outlet is not None else {'type': 'none'}
@@ -56,10 +86,10 @@ def cabinet_to_dict(cab: Cabinet, dirmanager: DirectoryManager) -> Dict[str, Any
         'ip': cab.ip,
         'description': cab.description,
         'region': cab.region.value,
-        'game': dirmanager.game_name(cab.filename, cab.region) if cab.filename is not None else "no game selected",
+        'game': dirmanager.game_name(cab.filename, cab.region) if cab.filename is not None and cab.filename in available_files else "no game selected",
         'filename': cab.filename,
         'options': sorted(
-            [{'file': filename, 'name': dirmanager.game_name(filename, cab.region)} for filename in cab.patches],
+            [{'file': filename, 'name': dirmanager.game_name(filename, cab.region)} for filename in selectable_files],
             key=lambda option: cast(str, option['name']),
         ),
         'target': cab.target.value,
@@ -73,6 +103,89 @@ def cabinet_to_dict(cab: Cabinet, dirmanager: DirectoryManager) -> Dict[str, Any
         'time_hack': cab.time_hack,
         'power_cycle': cab.power_cycle,
         'send_timeout': cab.send_timeout,
+    }
+
+
+def _all_managed_roms(dirmanager: DirectoryManager) -> Set[str]:
+    files: Set[str] = set()
+    for directory in dirmanager.directories:
+        for filename in dirmanager.games(directory):
+            files.add(os.path.join(directory, filename))
+    return files
+
+
+def _sync_cabinet_rom_references(cabinet: Cabinet, available_files: Set[str]) -> bool:
+    changed = False
+
+    for mapping in [cabinet.patches, cabinet.settings, cabinet.srams]:
+        stale_keys = [filename for filename in mapping if filename not in available_files]
+        for stale_key in stale_keys:
+            del mapping[stale_key]
+            changed = True
+
+    if cabinet.filename is not None and cabinet.filename not in available_files:
+        cabinet.filename = None
+        changed = True
+
+    return changed
+
+
+def rom_to_audit_dict(filename: str, dirmanager: DirectoryManager) -> Dict[str, Any]:
+    names: Dict[str, str] = {}
+    resolved_name = ""
+    name_source = "filename"
+    issues: List[str] = []
+
+    with open(filename, "rb") as fp:
+        data = fp.read(0x1000)
+        length = os.fstat(fp.fileno()).st_size
+
+    checksum = zlib.crc32(data, 0)
+    rom = NaomiRom(data)
+
+    if rom.valid:
+        try:
+            names = {
+                CabinetRegionEnum.REGION_JAPAN.value: rom.names[NaomiRomRegionEnum.REGION_JAPAN],
+                CabinetRegionEnum.REGION_USA.value: rom.names[NaomiRomRegionEnum.REGION_USA],
+                CabinetRegionEnum.REGION_EXPORT.value: rom.names[NaomiRomRegionEnum.REGION_EXPORT],
+                CabinetRegionEnum.REGION_KOREA.value: rom.names[NaomiRomRegionEnum.REGION_KOREA],
+                CabinetRegionEnum.REGION_AUSTRALIA.value: rom.names[NaomiRomRegionEnum.REGION_AUSTRALIA],
+            }
+            if all(not n for n in names.values()):
+                issues.append("rom header titles are blank")
+        except UnicodeDecodeError:
+            issues.append("rom header titles contain non-ascii bytes")
+    else:
+        issues.append("not a valid naomi header")
+
+    # This mirrors DirectoryManager.game_name() behavior so the UI can audit provenance.
+    checksum_key = f"{CabinetRegionEnum.REGION_JAPAN.value}-{checksum}-{length}"
+    if checksum_key in dirmanager.checksums:
+        resolved_name = dirmanager.checksums[checksum_key]
+        name_source = "checksum"
+    elif rom.valid and CabinetRegionEnum.REGION_JAPAN.value in names:
+        resolved_name = names[CabinetRegionEnum.REGION_JAPAN.value]
+        name_source = "header"
+    else:
+        resolved_name = os.path.splitext(os.path.basename(filename))[0].replace('_', ' ')
+        name_source = "filename"
+
+    if not resolved_name:
+        issues.append("resolved display name is blank")
+
+    return {
+        'filename': filename,
+        'basename': os.path.basename(filename),
+        'size': length,
+        'crc32': f"{checksum:08x}",
+        'valid_naomi_header': rom.valid,
+        'name_source': name_source,
+        'resolved_name': resolved_name,
+        'publisher': rom.publisher if rom.valid else "",
+        'serial': rom.serial.decode('ascii', errors='replace') if rom.valid else "",
+        'names': names,
+        'issues': issues,
     }
 
 
@@ -90,11 +203,12 @@ def after_request(response: Response) -> Response:
 def home() -> Response:
     cabman = app.config['CabinetManager']
     dirman = app.config['DirectoryManager']
+    available_files = _all_managed_roms(dirman)
     return make_response(
         render_template(
             'index.html',
             cabinets=sorted(
-                [cabinet_to_dict(cab, dirman) for cab in cabman.cabinets],
+                [cabinet_to_dict(cab, dirman, available_files=available_files) for cab in cabman.cabinets],
                 key=lambda cab: cast(str, cab['description']),
             ),
         ),
@@ -203,6 +317,21 @@ def roms() -> Dict[str, Any]:
         roms.append({'name': directory, 'files': sorted(dirman.games(directory))})
     return {
         'roms': sorted(roms, key=lambda rom: cast(str, rom['name'])),
+    }
+
+
+@app.route('/roms/audit')
+@jsonify
+def romsaudit() -> Dict[str, Any]:
+    dirman = app.config['DirectoryManager']
+    roms: List[Dict[str, Any]] = []
+    for directory in dirman.directories:
+        for name in dirman.games(directory):
+            filename = os.path.join(directory, name)
+            roms.append(rom_to_audit_dict(filename, dirman))
+
+    return {
+        'roms': sorted(roms, key=lambda rom: cast(str, rom['resolved_name']).lower()),
     }
 
 
@@ -391,9 +520,10 @@ def settings() -> Dict[str, Any]:
 def cabinets() -> Dict[str, Any]:
     cabman = app.config['CabinetManager']
     dirman = app.config['DirectoryManager']
+    available_files = _all_managed_roms(dirman)
     return {
         'cabinets': sorted(
-            [cabinet_to_dict(cab, dirman) for cab in cabman.cabinets],
+            [cabinet_to_dict(cab, dirman, available_files=available_files) for cab in cabman.cabinets],
             key=lambda cab: cast(str, cab['description']),
         ),
     }
@@ -657,6 +787,7 @@ def cabinetinfo(ip: str) -> Dict[str, Any]:
 @app.route('/cabinets/<ip>/games')
 @jsonify
 def romsforcabinet(ip: str) -> Dict[str, Any]:
+    requestid = request.args.get('requestid', 'default')
     cabman = app.config['CabinetManager']
     dirman = app.config['DirectoryManager']
     patchman = app.config['PatchManager']
@@ -664,71 +795,132 @@ def romsforcabinet(ip: str) -> Dict[str, Any]:
     settingsman = app.config['SettingsManager']
     cabinet = cabman.cabinet(ip)
 
+    available_files = _all_managed_roms(dirman)
+    if _sync_cabinet_rom_references(cabinet, available_files):
+        serialize_app(app)
+
+    all_filenames = sorted(list(available_files))
+
+    _set_games_progress(ip, requestid, {
+        'state': 'starting',
+        'message': 'starting rom parsing',
+        'current_file': None,
+        'processed': 0,
+        'total': len(all_filenames),
+        'updated_at': time.time(),
+    })
+
     roms: List[Dict[str, Any]] = []
-    for directory in dirman.directories:
-        for filename in dirman.games(directory):
-            full_filename = os.path.join(directory, filename)
-            patches = patchman.patches_for_game(full_filename)
-            patches = sorted(
-                [
-                    {
-                        'file': patch,
-                        'type': 'patch',
-                        'enabled': patch in cabinet.patches.get(full_filename, []),
-                        'name': patchman.patch_name(patch),
-                    }
-                    for patch in patches
-                ],
-                key=lambda patch: cast(str, patch['name']),
-            )
+    try:
+        for index, full_filename in enumerate(all_filenames):
+            _set_games_progress(ip, requestid, {
+                'state': 'parsing',
+                'message': f"now parsing {os.path.basename(full_filename)}",
+                'current_file': os.path.basename(full_filename),
+                'processed': index,
+                'total': len(all_filenames),
+                'updated_at': time.time(),
+            })
 
-            # Calculate whether we are allowed to modify settings or not, and
-            # if so, is there a setting enabled for this game.
-            if cabinet.target == NetDimmTargetEnum.TARGET_NAOMI:
-                naomi_region = {
-                    CabinetRegionEnum.REGION_JAPAN: NaomiRomRegionEnum.REGION_JAPAN,
-                    CabinetRegionEnum.REGION_USA: NaomiRomRegionEnum.REGION_USA,
-                    CabinetRegionEnum.REGION_EXPORT: NaomiRomRegionEnum.REGION_EXPORT,
-                    CabinetRegionEnum.REGION_KOREA: NaomiRomRegionEnum.REGION_KOREA,
-                    CabinetRegionEnum.REGION_AUSTRALIA: NaomiRomRegionEnum.REGION_AUSTRALIA,
-                }.get(cabinet.region, NaomiRomRegionEnum.REGION_JAPAN)
-                settings, present = settingsman.get_naomi_settings(
-                    full_filename,
-                    cabinet.settings.get(full_filename, None),
-                    patches=cabinet.patches.get(full_filename, []),
-                    region=naomi_region,
+            game_error: Optional[str] = None
+
+            try:
+                raw_patches = patchman.patches_for_game(full_filename)
+                patches = sorted(
+                    [
+                        {
+                            'file': patch,
+                            'type': 'patch',
+                            'enabled': patch in cabinet.patches.get(full_filename, []),
+                            'name': patchman.patch_name(patch),
+                        }
+                        for patch in raw_patches
+                    ],
+                    key=lambda patch: cast(str, patch['name']),
                 )
-                if settings:
-                    patches.append({
-                        'file': 'eeprom',
-                        'type': 'settings',
-                        'enabled': present,
-                        'settings': settings.to_json(),
-                    })
 
-                srams = sramman.srams_for_game(full_filename)
-                if srams:
-                    activesram = cabinet.srams.get(full_filename, None)
-                    patches.append({
-                        'file': 'sram',
-                        'type': 'sram',
-                        'active': activesram or "",
-                        'choices': [
-                            {
-                                "v": "",
-                                "t": "No SRAM File",
-                            },
-                            *sorted([{"v": f, "t": sramman.sram_name(f)} for f in srams], key=lambda e: cast(str, e['t']))
-                        ],
-                    })
+                # Calculate whether we are allowed to modify settings or not, and
+                # if so, is there a setting enabled for this game.
+                if cabinet.target == NetDimmTargetEnum.TARGET_NAOMI:
+                    naomi_region = {
+                        CabinetRegionEnum.REGION_JAPAN: NaomiRomRegionEnum.REGION_JAPAN,
+                        CabinetRegionEnum.REGION_USA: NaomiRomRegionEnum.REGION_USA,
+                        CabinetRegionEnum.REGION_EXPORT: NaomiRomRegionEnum.REGION_EXPORT,
+                        CabinetRegionEnum.REGION_KOREA: NaomiRomRegionEnum.REGION_KOREA,
+                        CabinetRegionEnum.REGION_AUSTRALIA: NaomiRomRegionEnum.REGION_AUSTRALIA,
+                    }.get(cabinet.region, NaomiRomRegionEnum.REGION_JAPAN)
+                    settings, present = settingsman.get_naomi_settings(
+                        full_filename,
+                        cabinet.settings.get(full_filename, None),
+                        patches=cabinet.patches.get(full_filename, []),
+                        region=naomi_region,
+                    )
+                    if settings:
+                        patches.append({
+                            'file': 'eeprom',
+                            'type': 'settings',
+                            'enabled': present,
+                            'settings': settings.to_json(),
+                        })
+
+                    srams = sramman.srams_for_game(full_filename)
+                    if srams:
+                        activesram = cabinet.srams.get(full_filename, None)
+                        patches.append({
+                            'file': 'sram',
+                            'type': 'sram',
+                            'active': activesram or "",
+                            'choices': [
+                                {
+                                    "v": "",
+                                    "t": "No SRAM File",
+                                },
+                                *sorted([{"v": f, "t": sramman.sram_name(f)} for f in srams], key=lambda e: cast(str, e['t']))
+                            ],
+                        })
+            except Exception as e:
+                print(f"Error building game metadata for {full_filename}: {e}")
+                print(traceback.format_exc())
+                patches = []
+                game_error = str(e)
 
             roms.append({
                 'file': full_filename,
                 'name': dirman.game_name(full_filename, cabinet.region),
                 'enabled': full_filename in cabinet.patches,
                 'patches': patches,
+                'error': game_error,
             })
+    except Exception as e:
+        _set_games_progress(ip, requestid, {
+            'state': 'error',
+            'message': str(e),
+            'current_file': None,
+            'processed': len(roms),
+            'total': len(all_filenames),
+            'updated_at': time.time(),
+        })
+        raise
+
+    _set_games_progress(ip, requestid, {
+        'state': 'complete',
+        'message': 'completed rom parsing',
+        'current_file': None,
+        'processed': len(all_filenames),
+        'total': len(all_filenames),
+        'updated_at': time.time(),
+    })
+
     return {'games': sorted(roms, key=lambda rom: cast(str, rom['name']))}
+
+
+@app.route('/cabinets/<ip>/games/progress')
+@jsonify
+def romsforcabinetprogress(ip: str) -> Dict[str, Any]:
+    requestid = request.args.get('requestid', 'default')
+    return {
+        'progress': _get_games_progress(ip, requestid),
+    }
 
 
 @app.route('/cabinets/<ip>/games', methods=['POST'])
@@ -870,6 +1062,16 @@ def spawn_app(config_file: str, debug: bool = False) -> Flask:
     app.config['SettingsManager'] = SettingsManager(os.path.abspath(naomi_settings))
     app.config['config_file'] = os.path.abspath(config_file)
     app.config['cabinet_file'] = cabinet_file
+
+    # If ROM files were deleted from disk, immediately clear stale per-cabinet
+    # references and persist so startup/runtime always reflects filesystem reality.
+    available_files = _all_managed_roms(app.config['DirectoryManager'])
+    cleaned_any = False
+    for cabinet in app.config['CabinetManager'].cabinets:
+        if _sync_cabinet_rom_references(cabinet, available_files):
+            cleaned_any = True
+    if cleaned_any:
+        serialize_app(app)
 
     return app
 

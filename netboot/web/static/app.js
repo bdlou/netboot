@@ -53,27 +53,10 @@ Vue.component('cabinet', {
     props: ['cabinet'],
     data: function() {
         return {
-            selecting: false,
-            choice: this.cabinet.filename,
-            games: {},
             admin: getCookie('admin') == 'true',
         };
     },
     methods: {
-        change: function() {
-            eventBus.$emit('selectingNewGame', true);
-            this.selecting = true;
-        },
-        choose: function() {
-            axios.post('/cabinets/' + this.cabinet.ip + '/filename', {filename: this.choice}).then(result => {
-                if (!result.data.error) {
-                    this.choice = result.data.filename;
-                    this.cabinet = result.data;
-                    this.selecting = false;
-                    eventBus.$emit('selectedNewGame', true);
-                }
-            });
-        },
         poweron: function() {
             axios.post('/cabinets/' + this.cabinet.ip + '/power/on', {}).then(result => {
                 if (!result.data.error) {
@@ -88,10 +71,6 @@ Vue.component('cabinet', {
                 }
             });
         },
-        cancel: function() {
-            this.selecting = false;
-            eventBus.$emit('selectedNewGame', true);
-        },
         update: function() {
             this.admin = getCookie('admin') == 'true';
         },
@@ -102,27 +81,17 @@ Vue.component('cabinet', {
     template: `
         <div class='cabinet'>
             <h3>{{ cabinet.description }}</h3>
+            <div class="italics">{{ cabinet.ip }}</div>
             <dl>
-                <dt>Game</dt>
-                <dd>
-                    <span v-if="!selecting">{{ cabinet.game }}</span>
-                    <span v-if="selecting">
-                        <select v-model="choice">
-                            <option v-for="game in cabinet.options" v-bind:value="game.file">{{ game.name }}</option>
-                        </select>
-                    </span>
-                    <span class="right">
-                        <button v-if="(cabinet.options.length > 1 || (cabinet.options.length == 1 && cabinet.options[0].name != cabinet.game)) && !selecting" class="small" v-on:click="change">Choose New Game</button>
-                        <button v-if="selecting" class="small" v-on:click="choose">Run This Game</button>
-                        <button v-if="selecting" class="small" v-on:click="cancel">Nevermind</button>
-                    </span>
-                </dd>
+                <dt>Current Game</dt><dd>{{ cabinet.game }}</dd>
                 <dt>Status</dt><dd><state v-bind:status="cabinet.status" v-bind:progress="cabinet.progress"></state></dd>
+                <dt>Target</dt><dd>{{ cabinet.target }} / {{ cabinet.version }}</dd>
             </dl>
             <div class="configure">
                 <button v-if="cabinet.controllable && cabinet.power_state == 'off'" :disabled="cabinet.status == 'power_cycle'" v-on:click="poweron">Turn Cabinet On</button>
                 <button v-if="cabinet.controllable && cabinet.power_state == 'on'" :disabled="cabinet.status == 'power_cycle'" v-on:click="poweroff">Turn Cabinet Off</button>
-                <a class="button" v-if="admin" v-bind:href="'config/cabinet/' + cabinet.ip">Configure Cabinet</a>
+                <a class="button" v-bind:href="'config/cabinet/' + cabinet.ip">Open Cabinet Workflow</a>
+                <a class="button" v-if="admin" v-bind:href="'config/cabinet/' + cabinet.ip">Advanced Config</a>
             </div>
         </div>
     `,
@@ -277,6 +246,7 @@ Vue.component('game', {
                 <label v-bind:for="game.file">{{ game.name }}</label>
             </h4>
             <div class="patches" v-if="game.enabled">
+                <div v-if="game.error" class="errorindicator">{{ game.error }}</div>
                 <patch v-for="patch in game.patches" v-bind:game="game" v-bind:patch="patch" v-bind:enabled="game.enabled" v-bind:key="patch"></patch>
                 <span v-if="game.patches.length == 0" class="italics">no patches available for game</span>
             </div>
@@ -763,43 +733,149 @@ Vue.component('outletconfig', {
 
 Vue.component('availablegames', {
     data: function() {
-        axios.get('/cabinets/' + cabinet.ip + '/games').then(result => {
-            if (!result.data.error) {
-                this.games = result.data.games;
-                this.loading = false;
-            }
-        });
         return {
             loading: true,
             saved: false,
             saving: false,
-            games: {}
+            games: {},
+            error: '',
+            status: 'idle',
+            statusMessage: 'waiting to load game inventory',
+            statusAt: '',
+            progressPoller: null,
+            currentRequestId: null,
         };
     },
     methods: {
-        update: function() {
+        setStatus: function(status, message) {
+            this.status = status;
+            this.statusMessage = message;
+            this.statusAt = new Date().toLocaleTimeString();
+        },
+        startProgressPolling: function(requestId) {
+            this.stopProgressPolling();
+            this.currentRequestId = requestId;
+            this.progressPoller = setInterval(function() {
+                axios.get('/cabinets/' + cabinet.ip + '/games/progress', {
+                    timeout: 5000,
+                    params: {requestid: requestId},
+                }).then(function(result) {
+                    if (result.data.error || !result.data.progress) {
+                        return;
+                    }
+
+                    var progress = result.data.progress;
+                    var processed = progress.processed || 0;
+                    var total = progress.total || 0;
+                    if (progress.current_file) {
+                        this.setStatus(progress.state || 'loading', 'now parsing ' + progress.current_file + ' (' + processed + '/' + total + ')');
+                    } else if (progress.message) {
+                        this.setStatus(progress.state || 'loading', progress.message + ' (' + processed + '/' + total + ')');
+                    }
+                }.bind(this)).catch(function() {
+                    // Ignore transient polling failures, main request handles hard errors.
+                });
+            }.bind(this), 400);
+        },
+        stopProgressPolling: function() {
+            if (this.progressPoller !== null) {
+                clearInterval(this.progressPoller);
+                this.progressPoller = null;
+            }
+        },
+        initialLoad: function() {
+            var startedAt = Date.now();
+            var requestId = String(Date.now()) + '-' + String(Math.floor(Math.random() * 1000000));
             this.loading = true;
-            axios.get('/cabinets/' + cabinet.ip + '/games').then(result => {
+            this.error = '';
+            this.saved = false;
+            this.setStatus('loading', 'loading available games for this cabinet');
+            this.startProgressPolling(requestId);
+            axios.get('/cabinets/' + cabinet.ip + '/games', {
+                timeout: 30000,
+                params: {requestid: requestId},
+            }).then(function(result) {
                 if (!result.data.error) {
                     this.games = result.data.games;
-                    this.loading = false;
+                    this.setStatus('success', 'loaded ' + this.games.length + ' games in ' + ((Date.now() - startedAt) / 1000).toFixed(1) + 's');
+                } else {
+                    this.error = result.data.message || 'failed to load available games';
+                    this.setStatus('error', this.error);
                 }
+            }.bind(this)).catch(function(error) {
+                this.error = (error && error.message) ? error.message : 'failed to load available games';
+                this.setStatus('error', this.error);
+            }.bind(this)).finally(function() {
+                this.stopProgressPolling();
+                this.loading = false;
+            }.bind(this));
+        },
+        update: function() {
+            var startedAt = Date.now();
+            var requestId = String(Date.now()) + '-' + String(Math.floor(Math.random() * 1000000));
+            this.loading = true;
+            this.error = '';
+            this.saved = false;
+            this.setStatus('loading', 'refreshing from current rom directories');
+            this.startProgressPolling(requestId);
+            axios.get('/cabinets/' + cabinet.ip + '/games', {
+                timeout: 30000,
+                params: {requestid: requestId},
+            }).then(result => {
+                if (!result.data.error) {
+                    this.games = result.data.games;
+                    this.setStatus('success', 'refreshed ' + this.games.length + ' games in ' + ((Date.now() - startedAt) / 1000).toFixed(1) + 's');
+                } else {
+                    this.error = result.data.message || 'failed to load available games';
+                    this.setStatus('error', this.error);
+                }
+            }).catch(function(error) {
+                this.error = (error && error.message) ? error.message : 'failed to load available games';
+                this.setStatus('error', this.error);
+            }.bind(this)).finally(function() {
+                this.stopProgressPolling();
+                this.loading = false;
             });
         },
         save: function() {
+            var startedAt = Date.now();
+            var requestId = String(Date.now()) + '-' + String(Math.floor(Math.random() * 1000000));
             this.saved = false;
             this.saving = true;
-            axios.post('/cabinets/' + cabinet.ip + '/games', {games: this.games}).then(result => {
+            this.error = '';
+            this.setStatus('saving', 'saving game selections and patch settings');
+            this.startProgressPolling(requestId);
+            axios.post(
+                '/cabinets/' + cabinet.ip + '/games',
+                {games: this.games},
+                {
+                    timeout: 30000,
+                    params: {requestid: requestId},
+                }
+            ).then(result => {
                 if (!result.data.error) {
                     this.games = result.data.games;
                     this.saved = true;
-                    this.saving = false;
+                    this.setStatus('success', 'saved game configuration in ' + ((Date.now() - startedAt) / 1000).toFixed(1) + 's');
+                } else {
+                    this.error = result.data.message || 'failed to save game configuration';
+                    this.setStatus('error', this.error);
                 }
+            }).catch(function(error) {
+                this.error = (error && error.message) ? error.message : 'failed to save game configuration';
+                this.setStatus('error', this.error);
+            }.bind(this)).finally(function() {
+                this.stopProgressPolling();
+                this.saving = false;
             });
         },
     },
     created () {
         eventBus.$on('changeCabinetType', this.update);
+        this.initialLoad();
+    },
+    beforeDestroy: function() {
+        this.stopProgressPolling();
     },
     template: `
         <div class='gamelist'>
@@ -811,11 +887,18 @@ Vue.component('availablegames', {
                 cabinet. If you select patches or settings for a particular game, they will be applied
                 to the game when it is sent to the cabinet.
             </div>
+            <div class="activitystatus">
+                <span>Status: {{ statusMessage }}</span>
+                <span class="italics" v-if="statusAt">(last update {{ statusAt }})</span>
+            </div>
             <game v-if="!loading" v-for="game in games" v-bind:game="game" v-bind:key="game"></game>
             <div v-if="loading"><img src="/static/loading-16.gif" width=16 height=16 /> loading...</div>
             <div v-if="!loading && Object.keys(games).length === 0">no applicable games</div>
+            <div v-if="error" class="errorindicator">{{ error }}</div>
             <div>&nbsp;</div>
-            <button v-on:click="save">Update Games</button>
+            <button class="small" v-on:click="update" :disabled="loading || saving">Refresh From ROM Directories</button>
+            <div>&nbsp;</div>
+            <button v-on:click="save" :disabled="loading || saving">Update Games</button>
             <span class="savingindicator" v-if="saving"><img src="/static/loading-16.gif" width=16 height=16 /> saving...</span>
             <span class="successindicator" v-if="saved">&check; saved</span>
         </div>
@@ -824,95 +907,218 @@ Vue.component('availablegames', {
 
 Vue.component('availablepatches', {
     data: function() {
-        axios.get('/patches/' + encodeURI(filename)).then(result => {
-            if (!result.data.error) {
-                this.patches = result.data.patches;
-                this.loading = false;
-            }
-        });
         return {
             loading: true,
-            patches: {}
+            patches: {},
+            recalculating: false,
+            error: '',
+            status: 'idle',
+            statusMessage: 'waiting to load patch mappings',
+            statusAt: '',
         };
     },
     methods: {
-        recalculatepatches: function() {
+        setStatus: function(status, message) {
+            this.status = status;
+            this.statusMessage = message;
+            this.statusAt = new Date().toLocaleTimeString();
+        },
+        loadPatches: function(action) {
+            var startedAt = Date.now();
             this.loading = true;
-            axios.delete('/patches/' + encodeURI(filename)).then(result => {
+            this.error = '';
+            this.setStatus('loading', action + ' patch mappings');
+            axios.get('/patches/' + encodeURI(filename), {timeout: 30000}).then(result => {
                 if (!result.data.error) {
                     this.patches = result.data.patches;
-                    this.loading = false;
+                    this.setStatus('success', 'loaded patch mappings in ' + ((Date.now() - startedAt) / 1000).toFixed(1) + 's');
+                } else {
+                    this.error = result.data.message || 'failed to load patch mappings';
+                    this.setStatus('error', this.error);
                 }
+            }).catch((error) => {
+                this.error = (error && error.message) ? error.message : 'failed to load patch mappings';
+                this.setStatus('error', this.error);
+            }).finally(() => {
+                this.loading = false;
             });
         },
+        recalculatepatches: function() {
+            var startedAt = Date.now();
+            this.recalculating = true;
+            this.error = '';
+            this.setStatus('recalculating', 'recalculating patch mappings');
+            axios.delete('/patches/' + encodeURI(filename), {timeout: 30000}).then(result => {
+                if (!result.data.error) {
+                    this.patches = result.data.patches;
+                    this.setStatus('success', 'recalculated patch mappings in ' + ((Date.now() - startedAt) / 1000).toFixed(1) + 's');
+                } else {
+                    this.error = result.data.message || 'failed to recalculate patch mappings';
+                    this.setStatus('error', this.error);
+                }
+            }).catch((error) => {
+                this.error = (error && error.message) ? error.message : 'failed to recalculate patch mappings';
+                this.setStatus('error', this.error);
+            }).finally(() => {
+                this.recalculating = false;
+            });
+        },
+    },
+    created: function() {
+        this.loadPatches('loading');
     },
     template: `
         <div class='patchlist'>
             <h3>Available Patches For This Rom</h3>
+            <div class="activitystatus">
+                <span>Status: {{ statusMessage }}</span>
+                <span class="italics" v-if="statusAt">(last update {{ statusAt }})</span>
+                <span class="errorindicator" v-if="error">{{ error }}</span>
+            </div>
             <directory v-if="!loading" v-for="patch in patches" v-bind:dir="patch" v-bind:key="patch"></directory>
             <div v-if="loading"><img src="/static/loading-16.gif" width=16 height=16 /> loading...</div>
             <div v-if="!loading && Object.keys(patches).length === 0">no applicable patches</div>
             <div>&nbsp;</div>
-            <button v-on:click="recalculatepatches">Recalculate Patch Files</button>
+            <button v-on:click="recalculatepatches" :disabled="loading || recalculating">Recalculate Patch Files</button>
+            <span class="savingindicator" v-if="recalculating"><img src="/static/loading-16.gif" width=16 height=16 /> recalculating...</span>
         </div>
     `,
 });
 
 Vue.component('availablesrams', {
     data: function() {
-        axios.get('/srams/' + encodeURI(filename)).then(result => {
-            if (!result.data.error) {
-                this.srams = result.data.srams;
-                this.loading = false;
-            }
-        });
         return {
             loading: true,
-            srams: {}
+            srams: {},
+            recalculating: false,
+            error: '',
+            status: 'idle',
+            statusMessage: 'waiting to load sram mappings',
+            statusAt: '',
         };
     },
     methods: {
-        recalculatesrams: function() {
+        setStatus: function(status, message) {
+            this.status = status;
+            this.statusMessage = message;
+            this.statusAt = new Date().toLocaleTimeString();
+        },
+        loadSrams: function(action) {
+            var startedAt = Date.now();
             this.loading = true;
-            axios.delete('/srams/' + encodeURI(filename)).then(result => {
+            this.error = '';
+            this.setStatus('loading', action + ' sram mappings');
+            axios.get('/srams/' + encodeURI(filename), {timeout: 30000}).then(result => {
                 if (!result.data.error) {
                     this.srams = result.data.srams;
-                    this.loading = false;
+                    this.setStatus('success', 'loaded sram mappings in ' + ((Date.now() - startedAt) / 1000).toFixed(1) + 's');
+                } else {
+                    this.error = result.data.message || 'failed to load sram mappings';
+                    this.setStatus('error', this.error);
                 }
+            }).catch((error) => {
+                this.error = (error && error.message) ? error.message : 'failed to load sram mappings';
+                this.setStatus('error', this.error);
+            }).finally(() => {
+                this.loading = false;
             });
         },
+        recalculatesrams: function() {
+            var startedAt = Date.now();
+            this.recalculating = true;
+            this.error = '';
+            this.setStatus('recalculating', 'recalculating sram mappings');
+            axios.delete('/srams/' + encodeURI(filename), {timeout: 30000}).then(result => {
+                if (!result.data.error) {
+                    this.srams = result.data.srams;
+                    this.setStatus('success', 'recalculated sram mappings in ' + ((Date.now() - startedAt) / 1000).toFixed(1) + 's');
+                } else {
+                    this.error = result.data.message || 'failed to recalculate sram mappings';
+                    this.setStatus('error', this.error);
+                }
+            }).catch((error) => {
+                this.error = (error && error.message) ? error.message : 'failed to recalculate sram mappings';
+                this.setStatus('error', this.error);
+            }).finally(() => {
+                this.recalculating = false;
+            });
+        },
+    },
+    created: function() {
+        this.loadSrams('loading');
     },
     template: `
         <div class='sramlist'>
             <h3>Available SRAM Files For This Rom</h3>
+            <div class="activitystatus">
+                <span>Status: {{ statusMessage }}</span>
+                <span class="italics" v-if="statusAt">(last update {{ statusAt }})</span>
+                <span class="errorindicator" v-if="error">{{ error }}</span>
+            </div>
             <directory v-if="!loading" v-for="sram in srams" v-bind:dir="sram" v-bind:key="sram"></directory>
             <div v-if="loading"><img src="/static/loading-16.gif" width=16 height=16 /> loading...</div>
             <div v-if="!loading && Object.keys(srams).length === 0">no applicable SRAM files</div>
             <div>&nbsp;</div>
-            <button v-on:click="recalculatesrams">Recalculate SRAM Files</button>
+            <button v-on:click="recalculatesrams" :disabled="loading || recalculating">Recalculate SRAM Files</button>
+            <span class="savingindicator" v-if="recalculating"><img src="/static/loading-16.gif" width=16 height=16 /> recalculating...</span>
         </div>
     `,
 });
 
 Vue.component('availabledefinitions', {
     data: function() {
-        axios.get('/settings/' + encodeURI(filename)).then(result => {
-            if (!result.data.error) {
-                this.settings = result.data.settings;
-                this.loading = false;
-            }
-        });
         return {
             loading: true,
-            settings: {}
+            settings: {},
+            error: '',
+            status: 'idle',
+            statusMessage: 'waiting to load settings definitions',
+            statusAt: '',
         };
+    },
+    methods: {
+        setStatus: function(status, message) {
+            this.status = status;
+            this.statusMessage = message;
+            this.statusAt = new Date().toLocaleTimeString();
+        },
+        loadDefinitions: function(action) {
+            var startedAt = Date.now();
+            this.loading = true;
+            this.error = '';
+            this.setStatus('loading', action + ' settings definitions');
+            axios.get('/settings/' + encodeURI(filename), {timeout: 30000}).then(result => {
+                if (!result.data.error) {
+                    this.settings = result.data.settings;
+                    this.setStatus('success', 'loaded settings definitions in ' + ((Date.now() - startedAt) / 1000).toFixed(1) + 's');
+                } else {
+                    this.error = result.data.message || 'failed to load settings definitions';
+                    this.setStatus('error', this.error);
+                }
+            }).catch((error) => {
+                this.error = (error && error.message) ? error.message : 'failed to load settings definitions';
+                this.setStatus('error', this.error);
+            }).finally(() => {
+                this.loading = false;
+            });
+        },
+    },
+    created: function() {
+        this.loadDefinitions('loading');
     },
     template: `
         <div class='patchlist'>
             <h3>Available Settings Definitions For This Rom</h3>
+            <div class="activitystatus">
+                <span>Status: {{ statusMessage }}</span>
+                <span class="italics" v-if="statusAt">(last update {{ statusAt }})</span>
+                <span class="errorindicator" v-if="error">{{ error }}</span>
+            </div>
             <directory v-if="!loading" v-for="setting in settings" v-bind:dir="setting" v-bind:key="setting"></directory>
             <div v-if="loading"><img src="/static/loading-16.gif" width=16 height=16 /> loading...</div>
             <div v-if="!loading && Object.keys(settings).length === 0">no applicable settings definitions</div>
+            <div>&nbsp;</div>
+            <button class="small" v-on:click="loadDefinitions('refreshing')" :disabled="loading">Refresh Definitions</button>
         </div>
     `,
 });
@@ -1068,8 +1274,247 @@ Vue.component('cabinetlist', {
         }.bind(this), 1000);
     },
     template: `
-        <div>
+        <div class="panel">
+            <h2>Cabinets</h2>
+            <div class="information top">
+                Use each cabinet workflow page to select games, patch settings, and SRAM choices for that cabinet.
+            </div>
             <cabinet v-for="cabinet in cabinets" v-bind:cabinet="cabinet" v-bind:key="cabinet.ip"></cabinet>
+            <div v-if="cabinets.length === 0" class="italics">No cabinets configured yet.</div>
+        </div>
+    `,
+});
+
+Vue.component('romaudit', {
+    data: function() {
+        return {
+            loading: true,
+            refreshing: false,
+            recalculating: false,
+            recalcSuccess: false,
+            filter: '',
+            filterHeader: 'all',
+            filterIssues: 'all',
+            filterPlatform: 'all',
+            admin: true,
+            roms: [],
+            error: '',
+            status: 'idle',
+            statusMessage: 'waiting to load rom audit data',
+            statusAt: '',
+        };
+    },
+    created () {
+        eventBus.$on('changeConfigButtons', this.update);
+        this.refresh();
+    },
+    computed: {
+        platforms: function() {
+            var platforms = new Set();
+            this.roms.forEach(function(rom) {
+                platforms.add('Naomi');
+            });
+            return Array.from(platforms).sort();
+        },
+        issueTypes: function() {
+            var issues = new Set();
+            this.roms.forEach(function(rom) {
+                rom.issues.forEach(function(issue) {
+                    issues.add(issue);
+                });
+            });
+            return Array.from(issues).sort();
+        },
+        filteredRoms: function() {
+            var needle = this.filter.toLowerCase();
+            var filterHeader = this.filterHeader;
+            var filterIssues = this.filterIssues;
+            
+            return this.roms.filter(function(rom) {
+                // Text filter
+                if (needle) {
+                    var matches = (
+                        rom.resolved_name.toLowerCase().indexOf(needle) >= 0 ||
+                        rom.basename.toLowerCase().indexOf(needle) >= 0 ||
+                        rom.serial.toLowerCase().indexOf(needle) >= 0 ||
+                        rom.publisher.toLowerCase().indexOf(needle) >= 0
+                    );
+                    if (!matches) return false;
+                }
+                
+                // Header filter
+                if (filterHeader !== 'all') {
+                    var isValid = rom.valid_naomi_header;
+                    if (filterHeader === 'valid' && !isValid) return false;
+                    if (filterHeader === 'invalid' && isValid) return false;
+                }
+                
+                // Issues filter
+                if (filterIssues !== 'all') {
+                    var hasIssues = rom.issues.length > 0;
+                    if (filterIssues === 'none' && hasIssues) return false;
+                    if (filterIssues === 'any' && !hasIssues) return false;
+                }
+                
+                return true;
+            });
+        },
+    },
+    methods: {
+        setStatus: function(status, message) {
+            this.status = status;
+            this.statusMessage = message;
+            this.statusAt = new Date().toLocaleTimeString();
+        },
+        update: function() {
+            this.admin = true;
+            if (this.roms.length == 0) {
+                this.refresh();
+            }
+        },
+        refresh: function() {
+            var startedAt = Date.now();
+            if (!this.admin) {
+                this.loading = false;
+                return;
+            }
+            this.loading = true;
+            this.refreshing = true;
+            this.error = '';
+            this.recalcSuccess = false;
+            this.setStatus('loading', 'loading rom audit entries');
+            axios.get('/roms/audit', {timeout: 30000}).then(result => {
+                if (!result.data.error) {
+                    this.roms = result.data.roms;
+                    this.setStatus('success', 'loaded ' + this.roms.length + ' rom records in ' + ((Date.now() - startedAt) / 1000).toFixed(1) + 's');
+                } else {
+                    this.error = result.data.message || 'failed to load rom audit data';
+                    this.setStatus('error', this.error);
+                }
+            }).catch((error) => {
+                this.error = (error && error.message) ? error.message : 'failed to load rom audit data';
+                this.setStatus('error', this.error);
+            }).finally(() => {
+                this.loading = false;
+                this.refreshing = false;
+            });
+        },
+        romConfigHref: function(rom) {
+            return '/config/rom/' + encodeURI(rom.filename);
+        },
+        recalculate: function(rom) {
+            var startedAt = Date.now();
+            this.recalculating = true;
+            this.recalcSuccess = false;
+            this.error = '';
+            this.setStatus('recalculating', 'recalculating patch and sram mappings for ' + rom.basename);
+
+            axios.delete('/patches/' + encodeURI(rom.filename), {timeout: 30000}).then(() => {
+                return axios.delete('/srams/' + encodeURI(rom.filename), {timeout: 30000});
+            }).then(() => {
+                this.recalculating = false;
+                this.recalcSuccess = true;
+                this.setStatus('success', 'recalculated assets for ' + rom.basename + ' in ' + ((Date.now() - startedAt) / 1000).toFixed(1) + 's');
+                this.refresh();
+            }).catch((error) => {
+                this.error = (error && error.message) ? error.message : 'failed to recalculate assets';
+                this.setStatus('error', this.error);
+                this.recalculating = false;
+            });
+        },
+    },
+    template: `
+        <div class='romaudit panel'>
+            <h2>ROM Library Audit And Management</h2>
+            <div class="information top">
+                Audit detected ROM metadata and where each display name came from (checksum, header, or filename).
+                Manage ROM naming and metadata at the library level here. Cabinet-specific game selection and options
+                belong in each cabinet workflow page.
+            </div>
+            <div class="romauditcontrols">
+                <div class="filterrow">
+                    <input v-model="filter" placeholder="filter by name, file, serial, publisher" />
+                    <select v-model="filterHeader" class="filterselect">
+                        <option value="all">All Headers</option>
+                        <option value="valid">Valid Headers</option>
+                        <option value="invalid">Invalid Headers</option>
+                    </select>
+                    <select v-model="filterIssues" class="filterselect">
+                        <option value="all">All Issues Status</option>
+                        <option value="none">No Issues</option>
+                        <option value="any">Has Issues</option>
+                    </select>
+                </div>
+                <div class="controlbuttons">
+                    <button class="small" v-on:click="refresh" :disabled="loading || refreshing || recalculating">Refresh</button>
+                    <span class="savingindicator" v-if="refreshing"><img src="/static/loading-16.gif" width=16 height=16 /> refreshing...</span>
+                    <span class="savingindicator" v-if="recalculating"><img src="/static/loading-16.gif" width=16 height=16 /> recalculating...</span>
+                    <span class="successindicator" v-if="recalcSuccess">&check; recalculated</span>
+                </div>
+            </div>
+            <div class="activitystatus">
+                <span>Status: {{ statusMessage }}</span>
+                <span class="italics" v-if="statusAt">(last update {{ statusAt }})</span>
+                <span class="errorindicator" v-if="error">{{ error }}</span>
+            </div>
+            <table v-if="!loading" class="romaudittable">
+                <tr>
+                    <th>Resolved Name</th>
+                    <th>Source</th>
+                    <th>Header</th>
+                    <th>Publisher</th>
+                    <th>Serial</th>
+                    <th>Issues</th>
+                    <th>Actions</th>
+                </tr>
+                <tr v-for="rom in filteredRoms" v-bind:key="rom.filename">
+                    <td>
+                        <div>{{ rom.resolved_name }}</div>
+                        <div class="italics">{{ rom.basename }}</div>
+                    </td>
+                    <td>{{ rom.name_source }}</td>
+                    <td>
+                        <span v-if="rom.valid_naomi_header" class="badge badge-valid">valid</span>
+                        <span v-else class="badge badge-invalid">invalid</span>
+                    </td>
+                    <td>{{ rom.publisher || '-' }}</td>
+                    <td>{{ rom.serial || '-' }}</td>
+                    <td>
+                        <span v-if="rom.issues.length > 0" class="issues-list">
+                            <span v-for="(issue, idx) in rom.issues" v-bind:key="idx" class="issue-badge">{{ issue }}</span>
+                        </span>
+                        <span v-else>-</span>
+                    </td>
+                    <td>
+                        <div class="romactions">
+                            <a v-bind:href="romConfigHref(rom)"
+                               class="iconbtn"
+                               title="Configure ROM"
+                               aria-label="Configure ROM"
+                            >
+                                <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                                    <circle cx="12" cy="12" r="3"/>
+                                    <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
+                                </svg>
+                            </a>
+                            <button
+                               class="iconbtn"
+                               v-on:click="recalculate(rom)"
+                               :disabled="recalculating || refreshing || loading"
+                               title="Recalculate assets"
+                               aria-label="Recalculate assets for this ROM"
+                            >
+                                <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
+                                    <polyline points="23 4 23 10 17 10"/>
+                                    <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/>
+                                </svg>
+                            </button>
+                        </div>
+                    </td>
+                </tr>
+            </table>
+            <div v-if="loading"><img src="/static/loading-16.gif" width=16 height=16 /> loading...</div>
+            <div v-if="!loading && filteredRoms.length === 0">no matching roms</div>
         </div>
     `,
 });
@@ -1235,6 +1680,10 @@ Vue.component('systemconfig', {
     },
     template: `
         <div v-if="admin" class="config">
+            <h2>System Administration</h2>
+            <div class="information top">
+                Global system paths, ROM metadata editing, and patch/SRAM maintenance are managed from this dashboard.
+            </div>
             <div>
                 <a class="button" href="/addcabinet">Add New Cabinet</a>
                 <a class="button" href="/config">Configure System</a>

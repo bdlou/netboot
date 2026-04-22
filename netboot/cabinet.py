@@ -487,32 +487,70 @@ class CabinetManager:
             try:
                 ip = str(ipaddress.IPv4Address(ip))
             except ValueError:
-                raise CabinetException("Invalid YAML file format for {yaml_file}, IP address {ip} is not valid!")
+                raise CabinetException(f"Invalid YAML file format for {yaml_file}, IP address {ip} is not valid!")
 
             if not isinstance(cab, dict):
                 raise CabinetException(f"Invalid YAML file format for {yaml_file}, missing cabinet details for {ip}!")
             for key in ["description", "filename", "roms"]:
                 if key not in cab:
                     raise CabinetException(f"Invalid YAML file format for {yaml_file}, missing {key} for {ip}!")
-            if cab['filename'] is not None and not os.path.isfile(str(cab['filename'])):
-                raise CabinetException(f"Invalid YAML file format for {yaml_file}, file {cab['filename']} for {ip} is not a file!")
-            for rom, patches in cab['roms'].items():
-                if not os.path.isfile(str(rom)):
-                    raise CabinetException(f"Invalid YAML file format for {yaml_file}, file {rom} for {ip} is not a file!")
+
+            raw_roms = cab['roms']
+            if not isinstance(raw_roms, dict):
+                raise CabinetException(f"Invalid YAML file format for {yaml_file}, expected roms mapping for {ip}!")
+
+            selected_filename = str(cab['filename']) if cab['filename'] is not None else None
+            if selected_filename is not None and not os.path.isfile(selected_filename):
+                print(f"Warning: {yaml_file} references missing selected ROM {selected_filename} for {ip}, clearing selection.")
+                selected_filename = None
+
+            sanitized_roms: Dict[str, List[str]] = {}
+            for rom, patches in raw_roms.items():
+                rom_path = str(rom)
+                if not os.path.isfile(rom_path):
+                    print(f"Warning: {yaml_file} references missing ROM {rom_path} for {ip}, skipping.")
+                    continue
+
+                valid_patches: List[str] = []
                 for patch in patches:
-                    if not os.path.isfile(str(patch)):
-                        raise CabinetException(f"Invalid YAML file format for {yaml_file}, file {patch} for {ip} is not a file!")
+                    patch_path = str(patch)
+                    if os.path.isfile(patch_path):
+                        valid_patches.append(patch_path)
+                    else:
+                        print(f"Warning: {yaml_file} references missing patch {patch_path} for {ip}, removing reference.")
+
+                sanitized_roms[rom_path] = valid_patches
+
+            raw_settings = cab.get('settings', {})
+            sanitized_settings: Dict[str, Optional[bytes]] = {}
+            for rom, settings in raw_settings.items():
+                rom_path = str(rom)
+                if rom_path not in sanitized_roms:
+                    continue
+                sanitized_settings[rom_path] = (bytes(settings) if bool(settings) else None)
+
+            raw_srams = cab.get('srams', {})
+            sanitized_srams: Dict[str, Optional[str]] = {}
+            for rom, sram in raw_srams.items():
+                rom_path = str(rom)
+                if rom_path not in sanitized_roms:
+                    continue
+                sram_path = (str(sram) if bool(sram) else None)
+                if sram_path is not None and not os.path.isfile(sram_path):
+                    print(f"Warning: {yaml_file} references missing SRAM {sram_path} for {ip}, clearing reference.")
+                    sram_path = None
+                sanitized_srams[rom_path] = sram_path
 
             cabinet = Cabinet(
                 ip=ip,
                 description=str(cab['description']),
                 region=CabinetRegionEnum(str(cab['region']).lower()),
-                filename=str(cab['filename']) if cab['filename'] is not None else None,
-                patches={str(rom): [str(p) for p in cab['roms'][rom]] for rom in cab['roms']},
+                filename=selected_filename,
+                patches=sanitized_roms,
                 # This is accessed differently since we have older YAML files that might need upgrading.
-                settings={str(rom): (bytes(data) if bool(data) else None) for (rom, data) in cab.get('settings', {}).items()},
+                settings=sanitized_settings,
                 # This is accessed differently since we have older YAML files that might need upgrading.
-                srams={str(rom): (str(data) if bool(data) else None) for (rom, data) in cab.get('srams', {}).items()},
+                srams=sanitized_srams,
                 outlet=cab.get('outlet'),
                 target=NetDimmTargetEnum(str(cab['target'])) if 'target' in cab else None,
                 version=NetDimmVersionEnum(str(cab['version'])) if 'version' in cab else None,
